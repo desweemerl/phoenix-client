@@ -41,9 +41,11 @@ import phoenixclient.PhoenixHttpServer
 import phoenixclient.PhoenixWebSocketConnection
 import phoenixclient.PhoenixWebSocketEvent
 import phoenixclient.VSN
+import phoenixclient.EngineClosedException
 import phoenixclient.WebSocketConnectException
 import phoenixclient.fromJson
 import phoenixclient.toJson
+import kotlinx.atomicfu.atomic
 
 
 // Ktor client with the WebSockets plugin, and the HTTP status of the last failed request for engines whose
@@ -107,8 +109,12 @@ class KtorHttpEngine internal constructor(
     // Reads and writes the frames of every connection, independently of the connectWebSocket() callers.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    // Set by close(): no connection or request after it (the Ktor client may still open some)
+    private val closed = atomic(false)
+
     override suspend fun request(request: PhoenixHttpRequest): PhoenixHttpResponse {
         val description = "${request.method} ${request.path}"
+        if (closed.value) throw HttpRequestException("$description failed: engine closed", EngineClosedException("Engine closed"))
 
         return try {
             withTimeout(request.timeout) {
@@ -144,6 +150,8 @@ class KtorHttpEngine internal constructor(
         headers: Map<String, String>,
         receiver: (event: PhoenixWebSocketEvent) -> Unit,
     ): Result<PhoenixWebSocketConnection> {
+        if (closed.value) return Result.failure(EngineClosedException("Engine closed: no WebSocket opened"))
+
         val socketPath = listOf(path.trim('/'), "websocket")
             .filter { it.isNotEmpty() }
             .joinToString("/", prefix = "/")
@@ -230,6 +238,7 @@ class KtorHttpEngine internal constructor(
 
     override fun close() {
         logger.i { "Closing engine" }
+        closed.value = true
         // Ends the readers and writers of every connection: each reader reports DISCONNECTED.
         scope.cancel()
         ktor.client.close()

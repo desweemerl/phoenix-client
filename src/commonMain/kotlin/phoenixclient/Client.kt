@@ -431,8 +431,15 @@ internal class ClientImpl(
                 }
             },
             onFailure = { ex ->
-                // A refused handshake (403) stops the client; other failures are retried.
-                receive(if ((ex as? WebSocketConnectException)?.isForbidden == true) Forbidden else Failure)
+                if (ex is EngineClosedException) {
+                    // Nothing to retry with: the client stops
+                    logger.i { "Engine closed: stopping the client" }
+                    // Both at once: never seen stopped while still connecting
+                    _state.update { ClientState(active = false, connectionState = ConnectionState.DISCONNECTED) }
+                } else {
+                    // A refused handshake (403) stops the client; other failures are retried.
+                    receive(if ((ex as? WebSocketConnectException)?.isForbidden == true) Forbidden else Failure)
+                }
                 setConnectionState(ConnectionState.DISCONNECTED)
             },
         )

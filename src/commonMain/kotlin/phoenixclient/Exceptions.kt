@@ -20,3 +20,6 @@ class WebSocketConnectException(message: String, val status: Int? = null, cause:
     Exception(message, cause) {
     val isForbidden: Boolean get() = status == 403
 }
+
+/** The engine was closed: it opens no connection and sends no request anymore. A client using it stops. */
+class EngineClosedException(message: String) : Exception(message)

@@ -99,6 +99,22 @@ class ClientTest : EngineTest() {
     }
 
     @Test
+    fun testClosedEngineStopsItsClients() = runTest {
+        withContext(Dispatchers.Default) {
+            withTimeout(5000) {
+                val engine = createEngine()
+                engine.close()
+
+                // No connection through a closed engine: the client stops instead of retrying
+                val client = phoenixClient(engine).getOrThrow()
+                client.connect(mapOf("token" to "user1234"))
+                client.state.first { !it.active }
+                assertEquals(ConnectionState.DISCONNECTED, client.state.first().connectionState)
+            }
+        }
+    }
+
+    @Test
     @ExperimentalCoroutinesApi
     fun testFailedConnectionCarriesTheStatus() = runTest {
         withContext(Dispatchers.Default) {
