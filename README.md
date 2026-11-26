@@ -65,6 +65,8 @@ suspend fun hello() {
 
     // Connects in the background, and reconnects whenever the connection is lost.
     client.connect(params = mapOf("token" to "user1234"))
+    // Used from the next connection attempt, e.g. once the token is renewed:
+    // client.update(params = mapOf("token" to "renewed"))
 
     // Waits for the connection, then joins.
     val channel = client.join("room:lobby").getOrThrow()

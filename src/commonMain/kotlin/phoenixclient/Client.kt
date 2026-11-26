@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.atomicfu.update
 import kotlinx.atomicfu.updateAndGet
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel.Factory.UNLIMITED
@@ -39,6 +40,13 @@ interface Client {
     val active: Boolean
 
     fun connect(params: Map<String, String> = mapOf(), headers: Map<String, String> = mapOf())
+
+    /**
+     * Replaces the [params] and/or the [headers] (null: unchanged) of the next connection attempts, the reconnections
+     * included, e.g. once a token is renewed. Both change together: an attempt never gets one without the other.
+     */
+    fun update(params: Map<String, String>? = null, headers: Map<String, String>? = null)
+
     suspend fun disconnect()
 
     suspend fun join(topic: String, payload: JsonElement = emptyPayload): Result<Channel>
@@ -60,6 +68,11 @@ fun refGenerator(): () -> Long {
         ref.updateAndGet { if (it == Long.MAX_VALUE) 0 else it + 1 }
     }
 }
+
+private data class ConnectionArgs(
+    val params: Map<String, String> = mapOf(),
+    val headers: Map<String, String> = mapOf(),
+)
 
 internal class ClientImpl(
     val path: String = DEFAULT_SOCKET_PATH,
@@ -132,6 +145,9 @@ internal class ClientImpl(
 
     // Connection of this client on the engine, which may hold others. Null unless connected.
     private val connection = atomic<PhoenixWebSocketConnection?>(null)
+
+    // Params and headers of the next connection attempt: given to connect(), replaced by update()
+    private val connectionArgs = atomic(ConnectionArgs())
 
     private fun sendToWebSocket(message: OutgoingMessage): Result<Unit> =
         connection.value?.send(message) ?: Result.failure(BadActionException("WebSocket is not connected"))
@@ -341,7 +357,7 @@ internal class ClientImpl(
         }
     }
 
-    private suspend fun launchWebSocket(params: Map<String, String>, headers: Map<String, String>) = coroutineScope {
+    private suspend fun launchWebSocket() = coroutineScope {
         if (state.value.connectionState != ConnectionState.DISCONNECTED) {
             return@coroutineScope
         }
@@ -380,7 +396,9 @@ internal class ClientImpl(
         // reconnect nor ever be seen disconnected.
         val result = try {
             withTimeoutOrNull(connectTimeout) {
-                httpEngine.connectWebSocket(path = path, params = params, headers = headers) { event ->
+                // As they are now: they may have been updated since the last attempt
+                val args = connectionArgs.value
+                httpEngine.connectWebSocket(path = path, params = args.params, headers = args.headers) { event ->
                     event.message?.let { receive(it) }
 
                     if (event.state == ConnectionState.DISCONNECTED) {
@@ -441,7 +459,7 @@ internal class ClientImpl(
         }
     }
 
-    private suspend fun monitorConnection(params: Map<String, String>, headers: Map<String, String>) {
+    private suspend fun monitorConnection() {
         dynamicTimer(retry) {
             if (!state.value.active) {
                 throw BadActionException("WebSocket is not active")
@@ -452,7 +470,7 @@ internal class ClientImpl(
                 webSocketJob?.cancelAndJoin()
                 webSocketJob = scope.launch {
                     withContext(dispatcher) {
-                        launchWebSocket(params = params, headers = headers)
+                        launchWebSocket()
                     }
                 }
             }
@@ -468,13 +486,14 @@ internal class ClientImpl(
             throw Exception("WebSocket is already active")
         }
 
+        connectionArgs.value = ConnectionArgs(params, headers)
         _state.update { ClientState(active = true, connectionState = it.connectionState) }
 
         // Retry after being disconnected
         scope.launch {
             withContext(dispatcher) {
                 try {
-                    monitorConnection(params = params, headers = headers)
+                    monitorConnection()
                 } catch (ex: Exception) {
                     logger.e { "Failed to launch the WebSocket: ${ex.message}" }
                     // Disconnected (or refused) before the first connection: the handshake may still be pending
@@ -508,7 +527,7 @@ internal class ClientImpl(
                         } else if (it.connectionState == ConnectionState.DISCONNECTED) {
                             heartbeatJob?.cancelAndJoin()
                             dirtyCloseChannels()
-                            monitorConnection(params = params, headers = headers)
+                            monitorConnection()
                         }
                     } catch (ex: Exception) {
                         logger.e { "ex: ${ex.message}" }
@@ -516,6 +535,10 @@ internal class ClientImpl(
                 }
             }
         }
+    }
+
+    override fun update(params: Map<String, String>?, headers: Map<String, String>?) {
+        connectionArgs.update { ConnectionArgs(params ?: it.params, headers ?: it.headers) }
     }
 
     override suspend fun disconnect() {
