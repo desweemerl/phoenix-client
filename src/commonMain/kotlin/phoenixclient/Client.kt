@@ -67,6 +67,7 @@ internal class ClientImpl(
     val heartbeatInterval: Long = DEFAULT_HEARTBEAT_INTERVAL,
     val heartbeatTimeout: Long = DEFAULT_HEARTBEAT_TIMEOUT,
     private val defaultTimeout: Long = DEFAULT_TIMEOUT,
+    private val connectTimeout: Long = DEFAULT_CONNECT_TIMEOUT,
     private val httpEngine: PhoenixHttpEngine,
     private val dispatcher: CoroutineDispatcher,
     private val scope: CoroutineScope,
@@ -374,16 +375,26 @@ internal class ClientImpl(
         var ended = false
         var opened: PhoenixWebSocketConnection? = null
 
-        val result = httpEngine.connectWebSocket(path = path, params = params, headers = headers) { event ->
-            event.message?.let { receive(it) }
+        // A handshake may never end (e.g. the app suspended while it was in progress): it is then given up, and
+        // retried. Cancelled (disconnect() while connecting), the client must not stay CONNECTING: it would neither
+        // reconnect nor ever be seen disconnected.
+        val result = try {
+            withTimeoutOrNull(connectTimeout) {
+                httpEngine.connectWebSocket(path = path, params = params, headers = headers) { event ->
+                    event.message?.let { receive(it) }
 
-            if (event.state == ConnectionState.DISCONNECTED) {
-                synchronized(lock) {
-                    ended = true
-                    opened?.let { connection.compareAndSet(it, null) }
-                    setConnectionState(ConnectionState.DISCONNECTED)
+                    if (event.state == ConnectionState.DISCONNECTED) {
+                        synchronized(lock) {
+                            ended = true
+                            opened?.let { connection.compareAndSet(it, null) }
+                            setConnectionState(ConnectionState.DISCONNECTED)
+                        }
+                    }
                 }
-            }
+            } ?: Result.failure(WebSocketConnectException("WebSocket handshake timed out after $connectTimeout ms"))
+        } catch (ex: CancellationException) {
+            setConnectionState(ConnectionState.DISCONNECTED)
+            throw ex
         }
 
         result.fold(
@@ -466,6 +477,8 @@ internal class ClientImpl(
                     monitorConnection(params = params, headers = headers)
                 } catch (ex: Exception) {
                     logger.e { "Failed to launch the WebSocket: ${ex.message}" }
+                    // Disconnected (or refused) before the first connection: the handshake may still be pending
+                    webSocketJob?.cancelAndJoin()
                     return@withContext
                 }
 
@@ -532,6 +545,7 @@ fun phoenixClient(
     heartbeatInterval: Long = DEFAULT_HEARTBEAT_INTERVAL,
     heartbeatTimeout: Long = DEFAULT_HEARTBEAT_TIMEOUT,
     defaultTimeout: Long = DEFAULT_TIMEOUT,
+    connectTimeout: Long = DEFAULT_CONNECT_TIMEOUT,
     dispatcher: CoroutineDispatcher = ioDispatcher,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ): Result<Client> =
@@ -543,6 +557,7 @@ fun phoenixClient(
                 heartbeatInterval,
                 heartbeatTimeout,
                 defaultTimeout,
+                connectTimeout,
                 httpEngine,
                 dispatcher,
                 scope,

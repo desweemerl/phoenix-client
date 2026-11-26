@@ -107,6 +107,7 @@ optional:
 | `heartbeatInterval` | 30 s | Interval between heartbeats; must be ≥ `defaultTimeout` |
 | `heartbeatTimeout` | 1 s | A heartbeat without reply within this delay closes the connection, which is then reopened |
 | `defaultTimeout` | 10 s | Timeout of `push` and `leave` |
+| `connectTimeout` | 10 s | A WebSocket handshake not done within this delay is given up, then retried |
 | `dispatcher` | `Dispatchers.IO` | Dispatcher running the connection |
 | `scope` | a new scope | Scope of the client's coroutines |
 
